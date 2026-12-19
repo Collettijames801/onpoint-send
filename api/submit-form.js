@@ -1,9 +1,12 @@
-// Receives the online Inspection Request Form and texts the answers to Mario.
+// Receives the online Inspection Request Form, then texts and emails the answers to Mario.
 // Runs on Vercel at /api/submit-form. Uses the same Twilio settings as /api/send.
 //
 // Environment variables used:
 //   TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
 //   NOTIFY_NUMBER - Mario's cell; the form answers are texted here.
+//   NOTIFY_EMAIL, GMAIL_USER, GMAIL_APP_PASSWORD - for the email (see _form-email.js)
+
+const { findMissedCall, sendFormEmail } = require("./_form-email");
 
 function clean(v, max) {
   return String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, max || 120);
@@ -94,21 +97,63 @@ module.exports = async (req, res) => {
 
   const body = lines.join("\n").slice(0, 1550);
 
-  try {
-    const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString("base64");
-    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${auth}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: new URLSearchParams({ To: notifyTo, From: TWILIO_FROM_NUMBER, Body: body }),
-    });
-    if (!r.ok) {
-      return res.status(502).json({ ok: false, error: "Your form couldn't be sent. Please try again, or call 732-606-3761." });
+  const twilio = { sid: TWILIO_ACCOUNT_SID, token: TWILIO_AUTH_TOKEN, from: TWILIO_FROM_NUMBER, to: notifyTo };
+
+  const textMario = async () => {
+    try {
+      const auth = Buffer.from(`${twilio.sid}:${twilio.token}`).toString("base64");
+      const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twilio.sid}/Messages.json`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ To: notifyTo, From: twilio.from, Body: body }),
+      });
+      return r.ok;
+    } catch {
+      return false;
     }
-    return res.status(200).json({ ok: true });
-  } catch {
+  };
+
+  const emailMario = async () => {
+    const call = await findMissedCall({ ...twilio, phone });
+    const sections = [];
+    if (call) {
+      sections.push(["Their missed call", [["Called", call.when], ["Message", call.message]]]);
+    }
+    sections.push(
+      ["Client", [
+        ["Name", name],
+        ["Phone", prettyPhone(b.client_phone)],
+        ["Email", clean(b.client_email, 100)],
+        ["Address", clientAddr],
+      ]],
+      ["Property", [["Address", propAddr]]],
+      ["Realtor", [
+        ["Name", clean(b.realtor_name, 80)],
+        ["Phone", b.realtor_phone ? prettyPhone(b.realtor_phone) : ""],
+        ["Email", clean(b.realtor_email, 100)],
+      ]],
+      ["Request", [
+        ["Send report to", reportTo],
+        ["Services", services.join(", ")],
+        ["Notes", clean(b.notes, 800)],
+      ]],
+    );
+    return sendFormEmail({
+      clientName: name,
+      clientEmail: clean(b.client_email, 100),
+      propertyLabel: clean(b.prop_city, 60),
+      sections,
+    });
+  };
+
+  // Only ask the client to resubmit if neither one reached Mario.
+  const [texted, emailed] = await Promise.all([textMario(), emailMario()]);
+  if (!texted) console.error("Form text to Mario failed");
+  if (!texted && !emailed) {
     return res.status(502).json({ ok: false, error: "Your form couldn't be sent. Please try again, or call 732-606-3761." });
   }
+  return res.status(200).json({ ok: true });
 };
